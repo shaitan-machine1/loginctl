@@ -1,15 +1,17 @@
 pub mod admin;
 pub mod cli;
 pub mod config;
-mod context;
+pub mod context;
 pub mod output;
 pub mod pam;
+pub mod power;
 
 use anyhow::Result;
 use cli::{Args, Command, PamCommand};
 
 pub fn run(args: Args) -> Result<String> {
     match args.command {
+        Command::Power { command } => power::run(command),
         Command::Seat { command } => admin::seat(command, args.timeout_seconds),
         Command::Session { command } => admin::session(command, args.timeout_seconds),
         Command::Scope { command } => {

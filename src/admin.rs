@@ -24,19 +24,21 @@ pub fn seat_with_config(
 fn seat_configured(
     command: SeatCommand,
     timeout_seconds: u64,
-    load: impl FnOnce() -> Result<crate::config::Config>,
+    _load: impl FnOnce() -> Result<crate::config::Config>,
 ) -> Result<String> {
     match command {
-        SeatCommand::List => Ok(output::seats(&load()?.configured_seats()?)),
-        SeatCommand::Status => seat_status(timeout_seconds),
-        SeatCommand::Refresh => {
-            let participants = load()?.configured_seats()?;
-            libmultiseatd::refresh_devices_with_timeout(&participants, timeout(timeout_seconds))
-                .context(
-                "explicit seat refresh failed (partial effects; no rollback or automatic retry)",
+        SeatCommand::List => {
+            let client = seat_context::Client::system_with_timeout(
+                timeout(timeout_seconds).min(Duration::from_secs(300)),
             )?;
-            Ok("Refreshed all configured seats.\n".into())
+            let seats = client
+                .list_contexts()?
+                .into_iter()
+                .map(|c| c.seat)
+                .collect::<std::collections::BTreeSet<_>>();
+            Ok(output::seats(&seats.into_iter().collect::<Vec<_>>()))
         }
+        SeatCommand::Status => seat_status(timeout_seconds),
         SeatCommand::Context { seat, command } => {
             crate::context::contexts(seat.as_str(), command, timeout_seconds)
         }
@@ -48,7 +50,6 @@ fn seat_configured(
                     format!("assign device group for {} to {seat}", device.display())
                 })?;
             let mut result = format_group("assigned", &group);
-            result.push_str(REFRESH_INSTRUCTION);
             if !group.has_master {
                 writeln!(
                     result,
@@ -63,31 +64,10 @@ fn seat_configured(
             let group = assigner(timeout_seconds)
                 .unassign(&device)
                 .with_context(|| format!("unassign device group for {}", device.display()))?;
-            Ok(format!(
-                "{}{REFRESH_INSTRUCTION}",
-                format_group("unassigned", &group)
-            ))
-        }
-        SeatCommand::Flush => {
-            let groups = assigner(timeout_seconds)
-                .flush()
-                .context("flush persistent seat assignments")?;
-            let mut result = if groups.is_empty() {
-                "No persistent assignments.\n".to_owned()
-            } else {
-                groups
-                    .iter()
-                    .map(|group| format_group("unassigned", group))
-                    .collect()
-            };
-            result.push_str(REFRESH_INSTRUCTION);
-            Ok(result)
+            Ok(format_group("unassigned", &group))
         }
     }
 }
-
-const REFRESH_INSTRUCTION: &str =
-    "Run `loginctl seat refresh` explicitly to apply assignments to running seats.\n";
 
 pub fn session(command: SessionCommand, timeout_seconds: u64) -> Result<String> {
     let client = SessiondClient::system(timeout(timeout_seconds))

@@ -4,7 +4,7 @@ pub struct SessionRow {
     pub session: SessionInfo,
     pub master: Option<(u32, u64)>,
 }
-use libmultiseatd::ContextInfo;
+use seat_context::ContextInfo;
 use seat_udev::{SeatDevice, SeatName};
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -24,21 +24,13 @@ pub fn failure(error: &anyhow::Error) -> String {
         }
         text.push(']');
     }
-    if let Some(refresh) = error.downcast_ref::<libmultiseatd::RefreshError>() {
-        for failure in &refresh.failures {
-            if let Some(name) = failure.error.name() {
-                write!(text, " [{} {:?}: {name}]", failure.seat, failure.stage)
-                    .expect("String write");
-            }
-        }
-    }
     text
 }
 pub fn seats(seats: &[String]) -> String {
     if seats.is_empty() {
         return "No seats.\n".into();
     }
-    let mut output = "CONFIGURED SEAT\n".to_owned();
+    let mut output = "CONTEXT SEAT\n".to_owned();
     for name in seats {
         writeln!(output, "{name}").expect("String write");
     }
@@ -113,28 +105,19 @@ pub fn contexts(contexts: &[ContextInfo]) -> String {
     if contexts.is_empty() {
         return "No contexts.\n".into();
     }
-    let mut output = "CONTEXT  VT  UIDS  ACTIVE  FOREGROUND  EFFECTIVE  CONNECTIONS\n".to_owned();
+    let mut output = "CONTEXT  SEAT  VT  MASTER  START  ACTIVE  FOREGROUND  EFFECTIVE\n".to_owned();
     for context in contexts {
-        let users = context
-            .desired_uids
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
         writeln!(
             output,
-            "{}  {}  {users}  {}  {}  {}  {}",
+            "{}  {}  {}  {}  {}  {}  {}  {}",
             context.id,
+            context.seat,
             context.vt,
+            context.master_pid,
+            context.master_start_time,
             context.active,
             context.foreground,
             context.effective,
-            context
-                .connection_handles
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
         )
         .expect("String write");
     }
@@ -196,19 +179,9 @@ mod tests {
     #[test]
     fn critical_remote_categories_survive_human_diagnostics() {
         let error = anyhow::Error::new(
-            libmultiseatd::ErrorKind::CriticalFailure.error("ACL deadline expired"),
+            seat_context::ErrorKind::CriticalFailure.error("ACL deadline expired"),
         );
-        assert!(failure(&error).contains("org.SGLogin.Multiseatd1.Error.CriticalFailure"));
-        let error = anyhow::Error::new(libmultiseatd::RefreshError {
-            addition_started: false,
-            failures: vec![libmultiseatd::SeatFailure {
-                seat: "seat0".into(),
-                stage: libmultiseatd::RefreshStage::Removal,
-                error: libmultiseatd::ErrorKind::CriticalFailure.error("ACL deadline expired"),
-            }],
-        });
-        assert!(failure(&error)
-            .contains("seat0 Removal: org.SGLogin.Multiseatd1.Error.CriticalFailure"));
+        assert!(failure(&error).contains("org.SGLogin.SeatContextd.Error.CriticalFailure"));
     }
     #[test]
     fn session_errors_keep_typed_and_remote_categories() {
@@ -263,19 +236,20 @@ mod tests {
     }
 
     #[test]
-    fn renders_scope_lookup_and_seven_context_fields() {
+    fn renders_scope_lookup_and_native_context_facts() {
         assert_eq!(scope_of(99, ""), "PID 99 is not in a managed scope.\n");
         let id = "01900000-0000-7000-8000-000000000000".parse().unwrap();
         let text = contexts(&[ContextInfo {
             id,
             vt: 7,
-            desired_uids: vec![1000],
-            connection_handles: vec![1, 2],
+            seat: "seat0".into(),
+            master_pid: 42,
+            master_start_time: 99,
             active: true,
             foreground: true,
             effective: true,
         }]);
-        assert!(text.contains("7  1000  true  true  true  1,2"));
+        assert!(text.contains("seat0  7  42  99  true  true  true"));
         assert!(!text.contains("CLEANUP"));
         assert!(!text.contains("PHASE"));
     }

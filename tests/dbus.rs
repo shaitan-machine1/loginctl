@@ -63,16 +63,14 @@ struct Server {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Server {
-    fn start(seat: &str, events: Arc<Mutex<Vec<String>>>) -> Self {
+    fn start(events: Arc<Mutex<Vec<String>>>) -> Self {
         let connection = Connection::new_system().unwrap();
         connection
-            .request_name(libmultiseatd::bus_name(seat).unwrap(), false, false, true)
+            .request_name(seat_context::BUS_NAME, false, false, true)
             .unwrap();
-        if seat == "seat0" {
-            connection
-                .request_name(lib_sessiond::bus::BUS_NAME, false, false, true)
-                .unwrap();
-        }
+        connection
+            .request_name(lib_sessiond::bus::BUS_NAME, false, false, true)
+            .unwrap();
         let mut crossroads = Crossroads::new();
         let session = crossroads.register(lib_sessiond::bus::INTERFACE_NAME, |builder| {
             builder.method("ListSessions", (), ("sessions",), |_, _, ()| {
@@ -104,14 +102,12 @@ impl Server {
                 },
             );
         });
-        let seat = seat.to_owned();
-        let seats = crossroads.register(libmultiseatd::INTERFACE_NAME, |builder| {
+        let seats = crossroads.register(seat_context::INTERFACE_NAME, |builder| {
             builder.method("ListContexts", (), ("contexts",), |_, _, ()| {
-                Ok((vec![libmultiseatd::ContextInfo {
+                Ok((vec![seat_context::ContextInfo {
                     id: CONTEXT_ID.parse().unwrap(),
                     vt: 7,
-                    desired_uids: vec![1000],
-                    connection_handles: vec![1],
+                    seat: "seat0".into(), master_pid: 42, master_start_time: 99,
                     active: true,
                     foreground: true,
                     effective: true,
@@ -119,9 +115,10 @@ impl Server {
             });
             builder.method(
                 "CreateContext",
-                ("vt",),
+                ("seat", "vt"),
                 ("authority", "id"),
-                |_, peers: &mut Vec<UnixStream>, (vt,): (u32,)| {
+                |_, peers: &mut Vec<UnixStream>, (seat, vt): (String, u32)| {
+                    assert_eq!(seat, "seat0");
                     assert_eq!(vt, 7);
                     let (endpoint, peer) = UnixStream::pair().unwrap();
                     peers.push(peer);
@@ -132,15 +129,16 @@ impl Server {
                 },
             );
             builder.method(
-                "CreateConnection",
-                ("authority",),
-                ("endpoint", "handle"),
-                |_, peers: &mut Vec<UnixStream>, (_authority,): (dbus::arg::OwnedFd,)| {
+                "OpenConnection",
+                ("service", "authority", "payload"),
+                ("id", "endpoint"),
+                |_, peers: &mut Vec<UnixStream>, (service, _authority, payload): (String, dbus::arg::OwnedFd, Vec<u8>)| {
+                    assert_eq!(service, "seat-deviced"); assert!(payload.is_empty());
                     let (endpoint, peer) = UnixStream::pair().unwrap();
                     peers.push(peer);
                     Ok((
+                        CONTEXT_ID.to_owned(),
                         unsafe { dbus::arg::OwnedFd::new(endpoint.into_raw_fd()) },
-                        1u32,
                     ))
                 },
             );
@@ -155,17 +153,26 @@ impl Server {
                     Ok(())
                 });
             }
-            for (method, stage) in [
-                ("RemoveUnassignedDevices", "remove"),
-                ("AddAssignedDevices", "add"),
-            ] {
-                let events = events.clone();
-                let seat = seat.clone();
-                builder.method(method, (), (), move |_, _, ()| {
-                    events.lock().unwrap().push(format!("{stage}:{seat}"));
-                    Ok(())
-                });
-            }
+            builder.method("GetContext", ("id",), ("context",), |_, _, (id,): (String,)| {
+                assert_eq!(id, CONTEXT_ID);
+                Ok((seat_context::ContextInfo {
+                    id: id.parse().unwrap(), seat: "seat0".into(), vt: 7,
+                    master_pid: 42, master_start_time: 99,
+                    active: true, foreground: true, effective: true,
+                },))
+            });
+            let opened = events.clone();
+            builder.method("OpenAccess", ("service", "authority", "payload"), ("id",), move |_, _, (service, _authority, payload): (String, dbus::arg::OwnedFd, Vec<u8>)| {
+                assert_eq!(service, "seat-deviced");
+                assert_eq!(payload, [1, 0, 0, 3, 232]);
+                opened.lock().unwrap().push("open-acl:1000".into());
+                Ok((CONTEXT_ID.to_owned(),))
+            });
+            let closed = events.clone();
+            builder.method("CloseAccess", ("service", "authority", "id"), (), move |_, _, (service, _authority, id): (String, dbus::arg::OwnedFd, String)| {
+                assert_eq!(service, "seat-deviced"); assert_eq!(id, CONTEXT_ID);
+                closed.lock().unwrap().push("close-acl".into()); Ok(())
+            });
         });
         crossroads.insert(
             lib_sessiond::bus::OBJECT_PATH,
@@ -173,7 +180,7 @@ impl Server {
             Vec::<UnixStream>::new(),
         );
         crossroads.insert(
-            libmultiseatd::OBJECT_PATH,
+            seat_context::OBJECT_PATH,
             &[seats],
             Vec::<UnixStream>::new(),
         );
@@ -204,28 +211,24 @@ impl Drop for Server {
     }
 }
 #[test]
-fn explicit_routing_refresh_root_owner_and_daemon_session_scope_clients() {
+fn native_context_access_root_owner_and_unchanged_session_scope_clients() {
     let _bus = PrivateBus::start();
     let events = Arc::new(Mutex::new(Vec::new()));
-    let first = Server::start("seat0", events.clone());
-    let second = Server::start("seat1", events.clone());
-    let config =
-        Config::parse("pam_file = \"/etc/pam.d/system-login\"\nseats = \"seat0 seat1\"").unwrap();
-    assert_eq!(
-        admin::seat_with_config(SeatCommand::List, 2, &config).unwrap(),
-        "CONFIGURED SEAT\nseat0\nseat1\n"
-    );
-    let invalid = Config::parse("pam_file = \"/etc/pam.d/system-login\"\nseats = \"*\"").unwrap();
-    let rejected = admin::seat_with_config(SeatCommand::Refresh, 2, &invalid).unwrap_err();
-    assert!(format!("{rejected:#}").contains("invalid configured seat"));
+    let first = Server::start(events.clone());
+    let config = Config::parse("pam_file = \"/etc/pam.d/system-login\"\n").unwrap();
     assert!(events.lock().unwrap().is_empty());
     if unsafe { libc::geteuid() } == 0 {
-        let client =
-            libmultiseatd::Client::system_with_timeout("seat0", Duration::from_secs(2)).unwrap();
-        let context = client.create_context(7).unwrap();
+        let client = seat_context::Client::system_with_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            admin::seat_with_config(SeatCommand::List, 2, &config).unwrap(),
+            "CONTEXT SEAT\nseat0\n"
+        );
+        let context = client.create_context("seat0", 7).unwrap();
         assert_eq!(context.id.to_string(), CONTEXT_ID);
-        let connection = client.create_connection(context.as_fd()).unwrap();
-        assert_eq!(connection.handle, 1);
+        let connection = client
+            .open_connection("seat-deviced", context.as_fd(), &[])
+            .unwrap();
+        assert_eq!(connection.id.to_string(), CONTEXT_ID);
         assert_ne!(
             unsafe { libc::fcntl(connection.as_fd().as_raw_fd(), libc::F_GETFD) }
                 & libc::FD_CLOEXEC,
@@ -233,13 +236,13 @@ fn explicit_routing_refresh_root_owner_and_daemon_session_scope_clients() {
         );
         let listed = admin::seat(
             SeatCommand::Context {
-                seat: seat_udev::SeatName::seat0(),
+                seat: "seat0".into(),
                 command: ContextCommand::List,
             },
             2,
         )
         .unwrap();
-        assert!(listed.contains("true  true  true  1"));
+        assert!(listed.contains("seat0  7  42  99  true  true  true"));
         assert!(!listed.contains("PHASE"));
         for command in [
             ContextCommand::Activate {
@@ -254,36 +257,49 @@ fn explicit_routing_refresh_root_owner_and_daemon_session_scope_clients() {
         ] {
             admin::seat(
                 SeatCommand::Context {
-                    seat: seat_udev::SeatName::seat0(),
+                    seat: "seat0".into(),
                     command,
                 },
                 2,
             )
             .unwrap();
         }
-        assert_eq!(
-            admin::seat_with_config(SeatCommand::Refresh, 2, &config).unwrap(),
-            "Refreshed all configured seats.\n"
-        );
-        assert_eq!(
-            *events.lock().unwrap(),
-            ["remove:seat0", "remove:seat1", "add:seat0", "add:seat1"]
-        );
-        drop(second);
-        events.lock().unwrap().clear();
-        let error = admin::seat_with_config(SeatCommand::Refresh, 2, &config).unwrap_err();
-        let failure = error.downcast_ref::<libmultiseatd::RefreshError>().unwrap();
-        assert!(!failure.addition_started);
-        assert_eq!(*events.lock().unwrap(), ["remove:seat0"]);
+        let grant = loginctl::context::contexts_with_client(
+            "seat0",
+            ContextCommand::Grant {
+                authority_fd: context.as_fd().as_raw_fd(),
+                uid: 1000,
+            },
+            &client,
+        )
+        .unwrap();
+        assert!(grant.contains(CONTEXT_ID));
+        loginctl::context::contexts_with_client(
+            "seat0",
+            ContextCommand::Revoke {
+                authority_fd: context.as_fd().as_raw_fd(),
+                access: CONTEXT_ID.parse().unwrap(),
+            },
+            &client,
+        )
+        .unwrap();
+        assert_eq!(*events.lock().unwrap(), ["open-acl:1000", "close-acl"]);
+        assert!(loginctl::context::contexts_with_client(
+            "seat-other",
+            ContextCommand::Activate {
+                context: context.id
+            },
+            &client
+        )
+        .is_err());
     } else {
-        let client = libmultiseatd::Client::system("seat0")
+        let client = seat_context::Client::system()
             .err()
             .expect("nonroot mock must not impersonate root service");
         assert_eq!(
-            client.name().and_then(libmultiseatd::ErrorKind::from_name),
-            Some(libmultiseatd::ErrorKind::NotAuthorized)
+            client.name().and_then(seat_context::ErrorKind::from_name),
+            Some(seat_context::ErrorKind::NotAuthorized)
         );
-        drop(second);
     }
     let (endpoint, peer) = UnixStream::pair().unwrap();
     assert!(admin::seat(
@@ -293,7 +309,7 @@ fn explicit_routing_refresh_root_owner_and_daemon_session_scope_clients() {
         1
     )
     .unwrap()
-    .contains("no process was terminated"));
+    .contains("does not certify device withdrawal"));
     let mut byte = [0];
     assert_eq!(std::io::Read::read(&mut &peer, &mut byte).unwrap(), 0);
     // Session commands never read daemon configuration or local containment.
@@ -344,13 +360,13 @@ fn explicit_routing_refresh_root_owner_and_daemon_session_scope_clients() {
     assert!(format!("{absent:#}").contains("sessiond service is unavailable"));
     let unavailable = admin::seat(
         SeatCommand::Context {
-            seat: seat_udev::SeatName::seat0(),
+            seat: "seat0".into(),
             command: ContextCommand::List,
         },
         1,
     )
     .unwrap_err();
-    assert!(format!("{unavailable:#}").contains("multiseatd service is unavailable"));
+    assert!(format!("{unavailable:#}").contains("seat-contextd service is unavailable"));
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join("test")).unwrap();
     std::fs::create_dir(root.path().join("test/child")).unwrap();

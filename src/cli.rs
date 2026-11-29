@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use lib_scoped::{ScopeId, TargetId};
-use libmultiseatd::ContextId;
+use seat_context::ContextId;
 use seat_udev::SeatName;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -20,6 +20,11 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Native power operations; successful requests mean accepted, not completed.
+    Power {
+        #[command(subcommand)]
+        command: PowerCommand,
+    },
     /// Inspect seats and manage seat assignments.
     Seat {
         #[command(subcommand)]
@@ -44,15 +49,14 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum SeatCommand {
-    /// List explicitly configured seats (not runtime discovery).
+    /// List seats with live contexts (not hardware registration).
     List,
     /// Show udev seats, devices, and persistent assignments.
     Status,
-    /// Apply assignments: all configured seats remove before any seat adds.
-    Refresh,
     /// Inspect and control capability-authorized contexts (not processes).
     Context {
-        seat: SeatName,
+        #[arg(value_parser = parse_seat)]
+        seat: String,
         #[command(subcommand)]
         command: ContextCommand,
     },
@@ -65,8 +69,6 @@ pub enum SeatCommand {
     Assign { device: PathBuf, seat: SeatName },
     /// Remove the persistent assignment for a device group.
     Unassign { device: PathBuf },
-    /// Remove every managed persistent assignment.
-    Flush,
 }
 
 #[derive(Debug, Subcommand)]
@@ -97,20 +99,53 @@ pub enum ContextCommand {
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
     },
-    /// Show only the context authorized by an inherited FD.
-    Status {
-        #[arg(long, value_parser = clap::value_parser!(i32).range(3..))]
-        authority_fd: i32,
-    },
     Grant {
         #[arg(long, value_parser = clap::value_parser!(i32).range(3..))]
         authority_fd: i32,
         uid: u32,
     },
+    /// Close one ACL demand by access ID, not by UID.
     Revoke {
         #[arg(long, value_parser = clap::value_parser!(i32).range(3..))]
         authority_fd: i32,
-        uid: u32,
+        access: ContextId,
+    },
+    /// Open a service-owned opaque access; payload is hexadecimal bytes.
+    OpenAccess {
+        service: String,
+        #[arg(long, value_parser = clap::value_parser!(i32).range(3..))]
+        authority_fd: i32,
+        #[arg(long, default_value = "", value_parser = parse_payload)]
+        payload: Payload,
+    },
+    CloseAccess {
+        service: String,
+        #[arg(long, value_parser = clap::value_parser!(i32).range(3..))]
+        authority_fd: i32,
+        access: ContextId,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PowerCommand {
+    Status,
+    Capabilities,
+    Suspend,
+    Poweroff,
+    Reboot,
+    Inhibitors,
+    /// Hold an inhibitor while COMMAND runs; do not delegate authority to it.
+    Inhibit {
+        #[arg(long, default_value = "sleep:shutdown")]
+        what: String,
+        #[arg(long, default_value = "block")]
+        mode: String,
+        #[arg(long, default_value = "loginctl")]
+        who: String,
+        #[arg(long, default_value = "administrative command")]
+        why: String,
+        #[arg(last = true, required = true)]
+        command: Vec<OsString>,
     },
 }
 
@@ -242,6 +277,26 @@ pub fn parse_session_id(value: &str) -> Result<String, String> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Payload(pub Vec<u8>);
+fn parse_payload(value: &str) -> Result<Payload, String> {
+    if value.len() > 8192
+        || !value.len().is_multiple_of(2)
+        || !value.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("payload must be at most 4096 hexadecimal-encoded bytes".into());
+    }
+    Ok(Payload(
+        (0..value.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&value[i..i + 2], 16).expect("validated hex"))
+            .collect(),
+    ))
+}
+fn parse_seat(value: &str) -> Result<String, String> {
+    seat_context::validate_seat(value).map_err(|e| e.to_string())?;
+    Ok(value.into())
+}
 fn parse_scope(value: &str) -> Result<String, String> {
     ScopeId::parse(value)
         .map(String::from)
@@ -273,7 +328,7 @@ mod tests {
     fn parses_every_command_group() {
         for args in [
             vec!["loginctl", "seat", "list"],
-            vec!["loginctl", "seat", "refresh"],
+            vec!["loginctl", "seat", "context", "seat/empty", "list"],
             vec!["loginctl", "seat", "status"],
             vec!["loginctl", "seat", "context", "seat0", "list"],
             vec!["loginctl", "seat", "disconnect", "--connection-fd", "3"],
@@ -308,7 +363,16 @@ mod tests {
             ],
             vec!["loginctl", "seat", "assign", "/dev/dri/card0", "seat1"],
             vec!["loginctl", "seat", "unassign", "/dev/dri/card0"],
-            vec!["loginctl", "seat", "flush"],
+            vec![
+                "loginctl",
+                "seat",
+                "context",
+                "seat0",
+                "open-access",
+                "seat-powerd",
+                "--authority-fd",
+                "3",
+            ],
             vec!["loginctl", "session", "list"],
             vec!["loginctl", "session", "close", SID],
             vec!["loginctl", "scope", "list"],

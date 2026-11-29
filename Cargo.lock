@@ -246,16 +246,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lib-multiseatd"
-version = "0.4.0"
-source = "git+https://github.com/shaitan-machine1/multiseatd.git?tag=v0.4.0#892ffd76653f74f7cfcd83823632c80093138e7b"
-dependencies = [
- "dbus",
- "libc",
- "uuid",
-]
-
-[[package]]
 name = "lib-scoped"
 version = "0.2.0"
 source = "git+https://github.com/shaitan-machine1/sessiond.git?rev=7b2038f3bc43c3c1c9ba030762672668a69b3f66#7b2038f3bc43c3c1c9ba030762672668a69b3f66"
@@ -264,6 +254,26 @@ dependencies = [
  "nix",
  "rustix",
  "thiserror",
+]
+
+[[package]]
+name = "lib-seat-context"
+version = "0.1.0"
+source = "git+https://github.com/shaitan-machine1/seat-contextd?rev=d0c41606dce1d0987668a1fa30467b6b2fb820d6#d0c41606dce1d0987668a1fa30467b6b2fb820d6"
+dependencies = [
+ "dbus",
+ "libc",
+ "uuid",
+]
+
+[[package]]
+name = "lib-seat-power"
+version = "0.1.0"
+source = "git+https://github.com/shaitan-machine1/seat-powerd?rev=f9033f8718d1107c25c0d3ac16b87ab7ae3e3214#f9033f8718d1107c25c0d3ac16b87ab7ae3e3214"
+dependencies = [
+ "dbus",
+ "lib-seat-context",
+ "libc",
 ]
 
 [[package]]
@@ -316,8 +326,9 @@ dependencies = [
  "clap",
  "dbus",
  "dbus-crossroads",
- "lib-multiseatd",
  "lib-scoped",
+ "lib-seat-context",
+ "lib-seat-power",
  "lib-sessiond",
  "libc",
  "seat-udev",
@@ -416,8 +427,8 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "seat-udev"
-version = "0.4.0"
-source = "git+https://github.com/shaitan-machine1/multiseatd.git?tag=v0.4.0#892ffd76653f74f7cfcd83823632c80093138e7b"
+version = "0.1.0"
+source = "git+https://github.com/shaitan-machine1/seat-deviced?rev=9228f6068dbaa46a20e37cb1e98f2609af048a5d#9228f6068dbaa46a20e37cb1e98f2609af048a5d"
 dependencies = [
  "libc",
  "nix",
